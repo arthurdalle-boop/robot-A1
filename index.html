@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Robot A1 manette</title>
+<style>
+/* Manette Bluetooth du robot A1 (groupe A1, TIPE Icam 2026-2027)
+   Envoie une lettre au module HM-10 : a avancer, b gauche, c droite, d reculer, s stop.
+   Appui = lettre du bouton, relachement = s. */
+:root{--bg:#10141c;--panel:#1b2230;--btn:#2a3446;--btn2:#36435a;--ink:#eef2f8;--mute:#8d99ad;--ok:#3ccf8e;--ko:#ff5c6a;--acc:#ffb547}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{display:flex;flex-direction:column;align-items:center;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom));gap:18px;
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
+header{width:100%;max-width:420px;display:flex;justify-content:space-between;align-items:center}
+h1{font-size:22px;margin:0;font-weight:700}
+.etat{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--mute)}
+.led{width:12px;height:12px;border-radius:50%;background:var(--ko);box-shadow:0 0 0 3px #ff5c6a22}
+.led.on{background:var(--ok);box-shadow:0 0 0 3px #3ccf8e33}
+#connexion{width:100%;max-width:420px;min-height:52px;border:0;border-radius:14px;background:var(--acc);color:#1d1400;font:700 17px system-ui,sans-serif}
+#connexion.on{background:var(--panel);color:var(--ink);border:1px solid var(--btn2)}
+#info{max-width:420px;width:100%;font-size:14px;color:var(--mute);text-align:center;min-height:20px}
+#info.erreur{color:var(--ko)}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);gap:12px;
+  width:min(88vw,360px);aspect-ratio:1;padding:14px;background:var(--panel);border-radius:28px}
+.pad button{border:0;border-radius:20px;background:var(--btn);color:var(--ink);display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:2px;font:700 30px system-ui,sans-serif;touch-action:none;transition:transform .05s}
+.pad button small{font:600 12px system-ui,sans-serif;color:var(--mute)}
+.pad button.actif{background:var(--acc);color:#1d1400;transform:scale(.95)}
+.pad button.actif small{color:#3d2a00}
+.pad button:disabled{opacity:.35}
+#stop{background:#3a2430;color:#ffb3bb}
+#stop.actif{background:var(--ko);color:#fff}
+.vide{visibility:hidden}
+.dernier{font-size:14px;color:var(--mute)}
+.dernier b{color:var(--ink);font-size:18px}
+@media (prefers-reduced-motion:reduce){.pad button{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Robot A1</h1>
+  <div class="etat"><span class="led" id="led"></span><span id="etat">Déconnecté</span></div>
+</header>
+
+<button id="connexion">Se connecter au robot</button>
+<div id="info"></div>
+
+<div class="pad" id="pad">
+  <span class="vide"></span>
+  <button data-l="a" aria-label="Avancer">▲<small>avancer</small></button>
+  <span class="vide"></span>
+  <button data-l="b" aria-label="Gauche">◀<small>gauche</small></button>
+  <button data-l="s" id="stop" aria-label="Stop">■<small>stop</small></button>
+  <button data-l="c" aria-label="Droite">▶<small>droite</small></button>
+  <span class="vide"></span>
+  <button data-l="d" aria-label="Reculer">▼<small>reculer</small></button>
+  <span class="vide"></span>
+</div>
+
+<div class="dernier">Dernière lettre envoyée : <b id="dernier">–</b></div>
+
+<script>
+{
+  // Module HM-10 : service FFE0, caracteristique FFE1 (liaison serie)
+  const SERVICE = 0xffe0, CARAC = 0xffe1;
+  let appareil = null, carac = null, file = Promise.resolve(), toucheActive = null;
+
+  const $ = id => document.getElementById(id);
+  const boutons = [...document.querySelectorAll('.pad button')];
+
+  function info(texte, erreur) { $('info').textContent = texte; $('info').classList.toggle('erreur', !!erreur); }
+
+  function majEtat(connecte) {
+    $('led').classList.toggle('on', connecte);
+    $('etat').textContent = connecte ? 'Connecté' : 'Déconnecté';
+    $('connexion').textContent = connecte ? 'Se déconnecter' : 'Se connecter au robot';
+    $('connexion').classList.toggle('on', connecte);
+    boutons.forEach(b => b.disabled = !connecte);
+  }
+
+  // Envoi d'une lettre ; les envois sont mis en file pour ne pas se chevaucher
+  function envoyer(lettre) {
+    if (!carac) return;
+    const octets = new TextEncoder().encode(lettre);
+    file = file.then(() => carac.writeValueWithoutResponse
+        ? carac.writeValueWithoutResponse(octets)
+        : carac.writeValue(octets))
+      .then(() => { $('dernier').textContent = lettre; })
+      .catch(e => info('Envoi impossible : ' + e.message, true));
+  }
+
+  async function connecter() {
+    if (!navigator.bluetooth) {
+      info('Bluetooth indisponible ici. Sur iPhone, ouvrez cette page dans l\'appli Bluefy ; sur Android ou PC, dans Chrome.', true);
+      return;
+    }
+    try {
+      info('Choisissez le module dans la liste (HMSoft, BT05, DSD TECH…)');
+      appareil = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICE] });
+      appareil.addEventListener('gattserverdisconnected', () => {
+        carac = null; majEtat(false); info('Connexion perdue. Reconnectez-vous.', true);
+      });
+      info('Connexion en cours…');
+      const serveur = await appareil.gatt.connect();
+      const service = await serveur.getPrimaryService(SERVICE);
+      carac = await service.getCharacteristic(CARAC);
+      majEtat(true);
+      info('Connecté à ' + (appareil.name || 'module') + '. Maintenez une flèche pour rouler.');
+      envoyer('s');
+    } catch (e) {
+      carac = null; majEtat(false);
+      if (e.name === 'NotFoundError') info('Aucun module choisi.', true);
+      else info('Échec : ' + e.message + ' (le module est-il un HM-10 ? est-il déjà connecté à une autre appli ?)', true);
+    }
+  }
+
+  $('connexion').addEventListener('click', () => {
+    if (carac && appareil && appareil.gatt.connected) { envoyer('s'); file.then(() => appareil.gatt.disconnect()); }
+    else connecter();
+  });
+
+  // Appui : lettre du bouton. Relachement : s (stop).
+  boutons.forEach(b => {
+    b.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      if (b.disabled) return;
+      try { b.setPointerCapture(e.pointerId); } catch (_) {}
+      toucheActive = b;
+      b.classList.add('actif');
+      envoyer(b.dataset.l);
+    });
+    const relacher = () => {
+      if (toucheActive !== b) return;
+      toucheActive = null;
+      b.classList.remove('actif');
+      if (b.dataset.l !== 's') envoyer('s');
+    };
+    b.addEventListener('pointerup', relacher);
+    b.addEventListener('pointercancel', relacher);
+    b.addEventListener('lostpointercapture', relacher);
+    b.addEventListener('contextmenu', e => e.preventDefault());
+  });
+
+  // Securite : arret si l'appli passe en arriere-plan
+  document.addEventListener('visibilitychange', () => { if (document.hidden) envoyer('s'); });
+
+  majEtat(false);
+  if (!navigator.bluetooth) info('Sur iPhone, ouvrez cette page dans l\'appli Bluefy (Safari ne gère pas le Bluetooth).');
+}
+</script>
+</body>
+</html>
